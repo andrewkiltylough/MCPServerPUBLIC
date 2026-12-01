@@ -176,10 +176,13 @@ Every tool returns a single `text` content block. When a tool fails, the result 
 
 ### Timeouts and the first sync
 
-The first `fetch_data` downloads the full history: about 8,000 files, which takes several minutes. Many MCP clients cancel a tool call after about 60 seconds. Either:
+The first `fetch_data` downloads the full history: about 54,000 files, which takes a while. Many MCP clients cancel a tool call after about 60 seconds. Either:
 
-- raise your client's tool-call timeout, as `client_session_timeout_seconds` does above, or
-- do the first sync before the agent ever runs, for example with your own script that calls the tool once, or one ETF at a time (`{"etf":"SPY"}`).
+- do the first sync from a terminal before the agent ever runs. It shows progress and has no timeout:
+  ```bash
+  node /abs/path/to/server/index.mjs fetch
+  ```
+- or raise your client's tool-call timeout, as `client_session_timeout_seconds` does above.
 
 After the first sync, each fetch only downloads new files and finishes quickly.
 

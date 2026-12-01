@@ -25,7 +25,17 @@ claude plugin install wallstreetsahead-data@wallstreetsahead
 
 Then type `/plugin` in Claude, choose `wallstreetsahead-data`, and enter your API key. Start a new session and ask: "get the latest market data".
 
-The first fetch downloads the full history, several thousand files, and takes a few minutes. After that each fetch only downloads what is new.
+The first fetch downloads the full history, about 54,000 files, and takes a while. After that each fetch only downloads what is new.
+
+## Downloading without an AI agent
+
+The same program downloads the reports from a terminal. Save your key as described under [Settings](#settings), then, from this folder:
+
+```bash
+node server/index.mjs fetch
+```
+
+It prints progress while it works, and only downloads what is new each time you run it. Add an ETF to fetch just that one (`node server/index.mjs fetch SPY`), use `check` instead of `fetch` to see what would be downloaded, or run `node server/index.mjs help` for every option. You can schedule the command, for example with Task Scheduler or cron, to keep a copy up to date. It exits with code 1 if any download failed.
 
 ## Getting an API key
 

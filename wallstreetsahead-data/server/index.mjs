@@ -15,6 +15,9 @@
 //
 // What it writes: report files under the local data folder, and nothing else.
 // It only adds or replaces files there; it never deletes anything.
+//
+// Run with a command, such as `node index.mjs fetch`, it does one job from a
+// terminal instead and exits; see the command line section near the end.
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -25,7 +28,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 const SERVER_NAME = 'wallstreetsahead-data';
-const SERVER_VERSION = '0.3.5';
+const SERVER_VERSION = '0.3.6';
 const INSTRUCTIONS =
   'Fetches the ETF mover reports from Azure Files into the local data folder. ' +
   'Call check_new_data to see what is missing, then fetch_data to download it.';
@@ -47,6 +50,8 @@ const ATTEMPTS = 3;
 const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_LISTED = 500;
 const MAX_FAILURES_SHOWN = 20;
+/** How often the command line prints a progress line during a long check or download. */
+const PROGRESS_INTERVAL_MS = 5_000;
 
 // ---------------------------------------------------------------- settings
 
@@ -113,8 +118,8 @@ function defaultLocalRoot() {
 function missingApiSettings(cfg) {
   if (!cfg.apiKey) {
     return (
-      'No API key found. Set it in Claude: run /plugin, choose wallstreetsahead-data and configure it. ' +
-      'Or add apiKey=... to ' + cfg.settingsFile + '. Then restart Claude.'
+      'No API key found. Add the line apiKey=<your key> to ' + cfg.settingsFile +
+      ', or set WALLSTREETSAHEAD_API_KEY. In the Claude plugin, run /plugin, choose wallstreetsahead-data, enter the key and restart Claude.'
     );
   }
   if (!cfg.apiUrl.startsWith('https://')) {
@@ -226,7 +231,7 @@ class GatewayError extends Error {
 function gatewayMessage(status, body) {
   switch (status) {
     case 401:
-      return 'The API key was rejected (401). Check the key set for the plugin is current, then restart Claude.';
+      return 'The API key was rejected (401). Check the key is current. In the Claude plugin, restart Claude after changing it.';
     case 403:
       return 'The API key is not allowed to read this data (403). Email support@wallstreetsahead.ai to check the key\'s subscription.';
     case 429:
@@ -364,8 +369,29 @@ function sinceFor(cfg, topFolder, filter) {
   return newest == null ? null : minusDays(newest, OVERLAP_DAYS);
 }
 
+/**
+ * Returns a function that passes a progress line to `progress` at most once per interval,
+ * or always when `force` is set. With no `progress` callback, as in MCP mode, it does nothing.
+ */
+function throttled(progress, intervalMs = PROGRESS_INTERVAL_MS) {
+  if (!progress) {
+    return () => {};
+  }
+  let last = 0;
+  return (line, force = false) => {
+    const now = Date.now();
+    if (force || now - last >= intervalMs) {
+      last = now;
+      progress(line);
+    }
+  };
+}
+
 /** Walks the share and works out which files are missing locally or differ in size. */
-async function plan(cfg, filter) {
+async function plan(cfg, filter, progress) {
+  const report = throttled(progress);
+  let foldersChecked = 0;
+  let filesFound = 0;
   const topFolders = [];
   let level = [];
   for (const e of await listRemoteDir(cfg, '')) {
@@ -395,6 +421,9 @@ async function plan(cfg, filter) {
           files.push({ relativePath: p, size: item.size, folderDate: dir.folderDate });
         }
       }
+      foldersChecked++;
+      filesFound += files.length;
+      report(`Checking for new files: ${foldersChecked} folders, ${filesFound} files found so far...`);
       return { dirs, files };
     });
     level = listings.flatMap((l) => l.dirs);
@@ -422,7 +451,9 @@ async function plan(cfg, filter) {
 }
 
 /** Downloads every file in the plan. Each file goes to a temporary name and is then moved into place. */
-async function download(cfg, planned) {
+async function download(cfg, planned, progress) {
+  const report = throttled(progress);
+  const total = planned.toDownload.length;
   let downloaded = 0;
   let bytes = 0;
   const failures = [];
@@ -435,6 +466,8 @@ async function download(cfg, planned) {
     } catch (e) {
       failures.push(f.relativePath + ': ' + e.message);
     }
+    const done = downloaded + failures.length;
+    report(`Downloaded ${downloaded} of ${total} files (${megabytes(bytes)})` + (failures.length ? `, ${failures.length} failed` : '') + '...', done === total);
   });
   failures.sort();
   return { downloaded, bytes, failures };
@@ -545,19 +578,27 @@ async function localStatus(cfg) {
   return out.concat(lines).join('\n');
 }
 
-async function checkNewData(cfg, args) {
+/**
+ * `ctx` is only passed by the command line: `ctx.progress` receives progress lines, and
+ * `ctx.failures` is set to the number of failed downloads so the exit code can reflect it.
+ */
+async function checkNewData(cfg, args, ctx) {
   const filter = parseFilter(args);
   requireApi(cfg);
-  return describe(await plan(cfg, filter), 'to download').join('\n');
+  return describe(await plan(cfg, filter, ctx?.progress), 'to download').join('\n');
 }
 
-async function fetchData(cfg, args) {
+async function fetchData(cfg, args, ctx) {
   const filter = parseFilter(args);
   requireApi(cfg);
-  const planned = await plan(cfg, filter);
+  const planned = await plan(cfg, filter, ctx?.progress);
   const out = describe(planned, 'selected');
   if (planned.toDownload.length > 0) {
-    const result = await download(cfg, planned);
+    ctx?.progress?.(`Found ${planned.toDownload.length} files to download (${megabytes(planned.toDownload.reduce((s, f) => s + f.size, 0))}).`);
+    const result = await download(cfg, planned, ctx?.progress);
+    if (ctx) {
+      ctx.failures = result.failures.length;
+    }
     out.push(`Downloaded: ${result.downloaded} files, ${megabytes(result.bytes)}`);
     out.push('Failed: ' + result.failures.length);
     for (const f of result.failures.slice(0, MAX_FAILURES_SHOWN)) {
@@ -740,16 +781,132 @@ async function handle(msg) {
   }
 }
 
+// ---------------------------------------------------------------- command line
+//
+// With a command argument the same tools run once from a terminal, with no agent:
+//   node index.mjs fetch [ETF] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--full]
+// The result goes to stdout and progress lines to stderr. With no argument the
+// program is the MCP server below, and nothing but the protocol goes to stdout.
+
+const CLI_COMMANDS = { fetch: 'fetch_data', check: 'check_new_data', status: 'local_status', list: 'list_remote' };
+
+const CLI_USAGE = `WallStreetsAhead.ai data ${SERVER_VERSION}
+
+Usage: node index.mjs <command> [options]
+
+Commands:
+  fetch [ETF]   Download new and changed reports to the data folder
+  check [ETF]   Show what fetch would download, without downloading
+  status        Show what is in the data folder now
+  list [PATH]   List one folder of the remote share, for example ETF_SPY
+
+Options for fetch and check:
+  --since YYYY-MM-DD   Earliest date folder to check
+  --until YYYY-MM-DD   Latest date folder to check
+  --full               Check the whole history, to repair gaps (slow)
+
+Examples:
+  node index.mjs fetch
+  node index.mjs fetch SPY
+  node index.mjs check --since 2026-11-01
+
+The API key is read from WALLSTREETSAHEAD_API_KEY or from
+~/.wallstreetsahead/wallstreetsahead.properties (apiKey=...).
+Run with no command to start the MCP server for an AI agent.
+`;
+
+/** Turns command-line words into the same arguments an agent would pass to the tool. */
+function parseCliArgs(command, words) {
+  const args = {};
+  const positional = [];
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    if (!word.startsWith('--')) {
+      positional.push(word);
+      continue;
+    }
+    const eq = word.indexOf('=');
+    const name = eq === -1 ? word.slice(2) : word.slice(2, eq);
+    if (name === 'full') {
+      args.full = true;
+    } else if (name === 'since' || name === 'until' || (name === 'etf' && command !== 'list')) {
+      const value = eq === -1 ? words[++i] : word.slice(eq + 1);
+      if (value == null || value.startsWith('--')) {
+        throw new Error(`--${name} needs a value`);
+      }
+      args[name] = value;
+    } else {
+      throw new Error('Unknown option: ' + word);
+    }
+  }
+  if ((args.full || args.since || args.until) && !(command === 'fetch' || command === 'check')) {
+    throw new Error(`--since, --until and --full only apply to fetch and check`);
+  }
+  if (positional.length > 1 || (positional.length === 1 && command === 'status')) {
+    throw new Error('Unexpected argument: ' + positional[command === 'status' ? 0 : 1]);
+  }
+  if (positional.length === 1) {
+    args[command === 'list' ? 'path' : 'etf'] = positional[0];
+  }
+  return args;
+}
+
+/** Runs one tool from the command line and returns the process exit code. */
+async function runCli(command, words) {
+  if (command === 'help' || command === '--help' || command === '-h') {
+    process.stdout.write(CLI_USAGE);
+    return 0;
+  }
+  if (command === 'version' || command === '--version') {
+    process.stdout.write(SERVER_VERSION + '\n');
+    return 0;
+  }
+  const tool = TOOLS.find((t) => t.name === CLI_COMMANDS[command]);
+  if (!tool) {
+    process.stderr.write(`Unknown command: ${command}\n\n` + CLI_USAGE);
+    return 2;
+  }
+  let args;
+  try {
+    args = parseCliArgs(command, words);
+  } catch (e) {
+    process.stderr.write(e.message + '\n\nRun "node index.mjs help" for usage.\n');
+    return 2;
+  }
+  const ctx = { progress: (line) => process.stderr.write(line + '\n'), failures: 0 };
+  try {
+    const cfg = loadConfig();
+    if (command === 'fetch' || command === 'check') {
+      ctx.progress('Data folder: ' + cfg.localRoot);
+      ctx.progress('Checking for new files (the first run checks the whole history, so it takes longer)...');
+    }
+    process.stdout.write((await tool.run(cfg, args, ctx)) + '\n');
+    return ctx.failures > 0 ? 1 : 0;
+  } catch (e) {
+    process.stderr.write('Error: ' + (e?.message || String(e)).split('\n')[0] + '\n');
+    return 1;
+  }
+}
+
 function main() {
   const major = Number(process.versions.node.split('.')[0]);
   if (major < 18) {
     process.stderr.write(`${SERVER_NAME} needs Node.js 18 or later; this is ${process.version}.\n`);
     process.exit(1);
   }
+  const [command, ...words] = process.argv.slice(2);
+  if (command) {
+    runCli(command, words).then((code) => {
+      process.exitCode = code;
+    });
+    return;
+  }
   // requests are handled one at a time, so two fetches never write the same files at once
   let queue = Promise.resolve();
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  input.on('line', (line) => {
+  input.on('line', (raw) => {
+    // Windows PowerShell puts a byte-order mark before text it pipes in
+    const line = raw.replace(/^﻿/, '');
     if (line.trim() === '') {
       return;
     }
